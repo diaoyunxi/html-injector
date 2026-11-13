@@ -24,7 +24,7 @@ const GITHUB_REPO = "https://api.github.com/repos/diaoyunxi/html-injector";
 const RELEASES_API = GITHUB_REPO + "/releases/latest";
 
 // 从 manifest.json 统一获取版本号
-let CURRENT_VERSION = "1.0.5"; // 与 manifest.json 保持同步
+let CURRENT_VERSION = "0.0.0"; // 占位，实际在 initConfig 中赋值
 
 // 内存配置缓存，避免每次 tabs.onUpdated 都读取 storage
 const cachedConfig = {
@@ -266,6 +266,13 @@ function injectScriptNode(target, node) {
  */
 function injectUserHtml(target, code) {
   // 危险代码检测（仅警告，不阻止注入——因为功能本身即为任意注入）。
+  // 覆盖：javascript: 伪协议、data: URI、事件处理属性（onXxx=）、
+  // 以及 svg/iframe/object/embed 等可执行脚本或加载外部资源的危险标签变体。
+  //
+  // 防御编码绕过：先对 HTML 做轻量级规范化，再匹配危险模式。
+  // 1. 将 HTML 十进制实体（&#NNN;）和十六进制实体（&#xHH;）解码为字符
+  // 2. 移除属性值中嵌入的制表符/换行符（可被用于拆分 "javascript:" 等关键字）
+  // 3. 使用更宽松的正则匹配，允许关键字内部出现空白字符
   const normalized = code
     .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
       return String.fromCharCode(parseInt(hex, 16));
@@ -281,18 +288,14 @@ function injectUserHtml(target, code) {
     console.warn("[HTML注入器] 检测到潜在危险代码（含事件属性或危险标签），请确认来源可信");
   }
 
-  // 修复：使用 DOMParser 正确解析 HTML，而非 textContent（后者将 HTML 当作纯文本，
-  // 导致 <script> 标签永远不被识别为 Element 节点，脚本注入功能失效）(CWE-682)
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(code, "text/html");
-  const nodes = Array.prototype.slice.call(doc.head.childNodes).concat(
-    Array.prototype.slice.call(doc.body.childNodes)
-  );
+  const temp = document.createElement("div");
+  temp.innerHTML = code;
 
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i];
+  while (temp.firstChild) {
+    const node = temp.firstChild;
     if (node.nodeType === 1 && node.tagName === "SCRIPT") {
       injectScriptNode(target, node);
+      temp.removeChild(node);
     } else {
       target.appendChild(node);
     }
@@ -411,7 +414,7 @@ function isDomainAllowed(tabUrl, domainRulesText) {
   }
 
   // 从 URL 中提取主机名
-  let hostname = "";
+  const hostname = "";
   try {
     hostname = new URL(tabUrl).hostname;
   } catch (e) {
@@ -423,7 +426,7 @@ function isDomainAllowed(tabUrl, domainRulesText) {
   // 逐行解析规则，支持通配符
   const rules = domainRulesText.split("\n");
   for (let i = 0; i < rules.length; i++) {
-    let rule = rules[i].trim();
+    const rule = rules[i].trim();
     if (!rule) continue;
 
     // 移除可能的协议前缀
