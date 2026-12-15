@@ -117,190 +117,10 @@ function checkForUpdate() {
     });
 }
 
-// ============ 注入逻辑拆分的子函数（在主世界中执行） ============
-
-/**
- * 注入置顶显示的 CSS 规则
- * @param {Element} target - 注入目标（head 或 documentElement）
- */
-function injectZindexCSS(target) {
-  const boostStyle = document.createElement("style");
-  boostStyle.id = "__html_injector_zindex_boost__";
-  boostStyle.textContent = [
-    "/* HTML 注入器 - 置顶显示 */",
-    "/* Live2D / 看板娘 */",
-    "#waifu, #waifu-tips, #waifu-toggle, #waifu-toggle-tips,",
-    ".waifu, .waifu-tips, .waifu-toggle,",
-    "div[id*='waifu' i], div[class*='waifu' i],",
-    "div[id*='live2d' i], div[class*='live2d' i],",
-    "canvas[id*='live2d' i], canvas[id*='waifu' i],",
-    "div[id*='L2D' i], div[class*='L2D' i],",
-    "/* 通用 widget 容器 */",
-    "div[id*='widget' i], div[class*='widget' i],",
-    "/* 看板娘工具栏 */",
-    "#waifu-tool, .waifu-tool {",
-    "  z-index: 2147483647 !important;",
-    "}"
-  ].join("\n");
-  target.appendChild(boostStyle);
-}
-
-/**
- * 判断元素是否为 widget 类元素
- * 提升到外部作用域，避免在 MutationObserver 回调中重复定义
- * @param {Element} el - DOM 元素
- * @returns {boolean}
- */
-function isWidgetLike(el) {
-  const id = (el.id || "").toLowerCase();
-  const cls = (el.className || "").toString().toLowerCase();
-  const keywords = ["waifu", "live2d", "l2d", "widget", "kanban"];
-  for (let k = 0; k < keywords.length; k++) {
-    if (id.indexOf(keywords[k]) >= 0 || cls.indexOf(keywords[k]) >= 0) {
-      return true;
-    }
-  }
-  // canvas 元素通常是 widget 的一部分
-  if (el.tagName === "CANVAS") return true;
-  // 包含 canvas 的固定/绝对定位 div
-  if (el.tagName === "DIV") {
-    const style = el.style;
-    // 快速预筛：先检查内联 style，避免触发 getComputedStyle 重排
-    if (style.position === "fixed" || style.position === "absolute") {
-      if (el.querySelector("canvas")) return true;
-    } else {
-      // 内联样式未设置时才回退到 getComputedStyle
-      const computed = window.getComputedStyle(el);
-      if ((computed.position === "fixed" || computed.position === "absolute") &&
-          el.querySelector("canvas")) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * 为元素及其子孙节点提升 z-index
- * @param {Element} node - 起始节点
- */
-function boostNodeZindex(node) {
-  if (isWidgetLike(node)) {
-    node.style.setProperty("z-index", "2147483647", "important");
-  }
-  // 使用 TreeWalker 遍历子孙节点，避免 querySelectorAll 创建中间数组
-  if (node.nodeType === 1) {
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT, {
-      acceptNode: function (child) {
-        const tag = child.tagName;
-        if (tag === "DIV" || tag === "CANVAS" || tag === "IFRAME" || tag === "SPAN") {
-          return NodeFilter.FILTER_ACCEPT;
-        }
-        return NodeFilter.FILTER_SKIP;
-      }
-    });
-    while (walker.nextNode()) {
-      const child = walker.currentNode;
-      if (isWidgetLike(child)) {
-        child.style.setProperty("z-index", "2147483647", "important");
-      }
-    }
-  }
-}
-
-/**
- * 启动 MutationObserver 监控动态创建的 widget 元素
- * @param {Element} target - 注入目标
- */
-function observeWidgets(target) {
-  const zObserver = new MutationObserver(function (mutations) {
-    for (let m = 0; m < mutations.length; m++) {
-      const mutation = mutations[m];
-      const addedNodes = mutation.addedNodes;
-      for (let n = 0; n < addedNodes.length; n++) {
-        const node = addedNodes[n];
-        if (node.nodeType !== 1) continue;
-        boostNodeZindex(node);
-      }
-    }
-  });
-
-  zObserver.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
-
-  // 30 秒后停止观察（部分 widget 初始化较慢，延长时间以确保捕获动态创建的元素）
-  const timerId = setTimeout(function () {
-    zObserver.disconnect();
-  }, 30000);
-
-  // 返回 timerId 以便外部需要时清理
-  return timerId;
-}
-
-/**
- * 注入用户 HTML 代码中的脚本节点
- * script 标签必须用 createElement 重新创建才会执行
- * @param {Element} target - 注入目标
- * @param {Element} node - script 节点
- */
-function injectScriptNode(target, node) {
-  const script = document.createElement("script");
-  // 复制所有属性（src、type、async、defer、crossorigin 等）
-  for (let i = 0; i < node.attributes.length; i++) {
-    const attr = node.attributes[i];
-    script.setAttribute(attr.name, attr.value);
-  }
-  // 如果有内联代码，设置 textContent
-  if (node.textContent) {
-    script.textContent = node.textContent;
-  }
-  target.appendChild(script);
-}
-
-/**
- * 注入用户的 HTML 代码到页面
- * @param {Element} target - 注入目标
- * @param {string} code - 用户输入的 HTML 代码
- */
-function injectUserHtml(target, code) {
-  // 危险代码检测（仅警告，不阻止注入——因为功能本身即为任意注入）。
-  // 覆盖：javascript: 伪协议、data: URI、事件处理属性（onXxx=）、
-  // 以及 svg/iframe/object/embed 等可执行脚本或加载外部资源的危险标签变体。
-  //
-  // 防御编码绕过：先对 HTML 做轻量级规范化，再匹配危险模式。
-  // 1. 将 HTML 十进制实体（&#NNN;）和十六进制实体（&#xHH;）解码为字符
-  // 2. 移除属性值中嵌入的制表符/换行符（可被用于拆分 "javascript:" 等关键字）
-  // 3. 使用更宽松的正则匹配，允许关键字内部出现空白字符
-  const normalized = code
-    .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
-      return String.fromCharCode(parseInt(hex, 16));
-    })
-    .replace(/&#(\d+);/g, function (_, dec) {
-      return String.fromCharCode(parseInt(dec, 10));
-    })
-    .replace(/[\t\n\r]/g, "");
-  const dangerous = /j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:|data\s*:/i;
-  const dangerousTags = /<\s*(svg|iframe|object|embed)\b/i;
-  const dangerousAttrs = /\bon\w+\s*=/i;
-  if (dangerous.test(normalized) || dangerousTags.test(code) || dangerousAttrs.test(code)) {
-    console.warn("[HTML注入器] 检测到潜在危险代码（含事件属性或危险标签），请确认来源可信");
-  }
-
-  const temp = document.createElement("div");
-  temp.innerHTML = code;
-
-  while (temp.firstChild) {
-    const node = temp.firstChild;
-    if (node.nodeType === 1 && node.tagName === "SCRIPT") {
-      injectScriptNode(target, node);
-      temp.removeChild(node);
-    } else {
-      target.appendChild(node);
-    }
-  }
-}
+// ============ 注入逻辑（自包含，随 executeScript 序列化到 MAIN world） ============
+// chrome.scripting.executeScript({ func }) 只会序列化函数本身，不会携带
+// Service Worker 里同作用域的其它函数。因此所有辅助函数必须定义在
+// mainWorldInject 内部，否则注入到页面后会抛 ReferenceError。
 
 /**
  * 主注入函数（在页面主世界中执行）
@@ -308,6 +128,191 @@ function injectUserHtml(target, code) {
  * @param {boolean} boostZindex - 是否启用置顶显示
  */
 function mainWorldInject(code, boostZindex) {
+
+  /**
+   * 注入置顶显示的 CSS 规则
+   * @param {Element} target - 注入目标（head 或 documentElement）
+   */
+  function injectZindexCSS(target) {
+    const boostStyle = document.createElement("style");
+    boostStyle.id = "__html_injector_zindex_boost__";
+    boostStyle.textContent = [
+      "/* HTML 注入器 - 置顶显示 */",
+      "/* Live2D / 看板娘 */",
+      "#waifu, #waifu-tips, #waifu-toggle, #waifu-toggle-tips,",
+      ".waifu, .waifu-tips, .waifu-toggle,",
+      "div[id*='waifu' i], div[class*='waifu' i],",
+      "div[id*='live2d' i], div[class*='live2d' i],",
+      "canvas[id*='live2d' i], canvas[id*='waifu' i],",
+      "div[id*='L2D' i], div[class*='L2D' i],",
+      "/* 通用 widget 容器 */",
+      "div[id*='widget' i], div[class*='widget' i],",
+      "/* 看板娘工具栏 */",
+      "#waifu-tool, .waifu-tool {",
+      "  z-index: 2147483647 !important;",
+      "}"
+    ].join("\n");
+    target.appendChild(boostStyle);
+  }
+
+  /**
+   * 判断元素是否为 widget 类元素
+   * 提升到外部作用域，避免在 MutationObserver 回调中重复定义
+   * @param {Element} el - DOM 元素
+   * @returns {boolean}
+   */
+  function isWidgetLike(el) {
+    const id = (el.id || "").toLowerCase();
+    const cls = (el.className || "").toString().toLowerCase();
+    const keywords = ["waifu", "live2d", "l2d", "widget", "kanban"];
+    for (let k = 0; k < keywords.length; k++) {
+      if (id.indexOf(keywords[k]) >= 0 || cls.indexOf(keywords[k]) >= 0) {
+        return true;
+      }
+    }
+    // canvas 元素通常是 widget 的一部分
+    if (el.tagName === "CANVAS") return true;
+    // 包含 canvas 的固定/绝对定位 div
+    if (el.tagName === "DIV") {
+      const style = el.style;
+      // 快速预筛：先检查内联 style，避免触发 getComputedStyle 重排
+      if (style.position === "fixed" || style.position === "absolute") {
+        if (el.querySelector("canvas")) return true;
+      } else {
+        // 内联样式未设置时才回退到 getComputedStyle
+        const computed = window.getComputedStyle(el);
+        if ((computed.position === "fixed" || computed.position === "absolute") &&
+            el.querySelector("canvas")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 为元素及其子孙节点提升 z-index
+   * @param {Element} node - 起始节点
+   */
+  function boostNodeZindex(node) {
+    if (isWidgetLike(node)) {
+      node.style.setProperty("z-index", "2147483647", "important");
+    }
+    // 使用 TreeWalker 遍历子孙节点，避免 querySelectorAll 创建中间数组
+    if (node.nodeType === 1) {
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT, {
+        acceptNode: function (child) {
+          const tag = child.tagName;
+          if (tag === "DIV" || tag === "CANVAS" || tag === "IFRAME" || tag === "SPAN") {
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+      });
+      while (walker.nextNode()) {
+        const child = walker.currentNode;
+        if (isWidgetLike(child)) {
+          child.style.setProperty("z-index", "2147483647", "important");
+        }
+      }
+    }
+  }
+
+  /**
+   * 启动 MutationObserver 监控动态创建的 widget 元素
+   * @param {Element} target - 注入目标
+   */
+  function observeWidgets(target) {
+    const zObserver = new MutationObserver(function (mutations) {
+      for (let m = 0; m < mutations.length; m++) {
+        const mutation = mutations[m];
+        const addedNodes = mutation.addedNodes;
+        for (let n = 0; n < addedNodes.length; n++) {
+          const node = addedNodes[n];
+          if (node.nodeType !== 1) continue;
+          boostNodeZindex(node);
+        }
+      }
+    });
+
+    zObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+
+    // 30 秒后停止观察（部分 widget 初始化较慢，延长时间以确保捕获动态创建的元素）
+    const timerId = setTimeout(function () {
+      zObserver.disconnect();
+    }, 30000);
+
+    // 返回 timerId 以便外部需要时清理
+    return timerId;
+  }
+
+  /**
+   * 注入用户 HTML 代码中的脚本节点
+   * script 标签必须用 createElement 重新创建才会执行
+   * @param {Element} target - 注入目标
+   * @param {Element} node - script 节点
+   */
+  function injectScriptNode(target, node) {
+    const script = document.createElement("script");
+    // 复制所有属性（src、type、async、defer、crossorigin 等）
+    for (let i = 0; i < node.attributes.length; i++) {
+      const attr = node.attributes[i];
+      script.setAttribute(attr.name, attr.value);
+    }
+    // 如果有内联代码，设置 textContent
+    if (node.textContent) {
+      script.textContent = node.textContent;
+    }
+    target.appendChild(script);
+  }
+
+  /**
+   * 注入用户的 HTML 代码到页面
+   * @param {Element} target - 注入目标
+   * @param {string} code - 用户输入的 HTML 代码
+   */
+  function injectUserHtml(target, code) {
+    // 危险代码检测（仅警告，不阻止注入——因为功能本身即为任意注入）。
+    // 覆盖：javascript: 伪协议、data: URI、事件处理属性（onXxx=）、
+    // 以及 svg/iframe/object/embed 等可执行脚本或加载外部资源的危险标签变体。
+    //
+    // 防御编码绕过：先对 HTML 做轻量级规范化，再匹配危险模式。
+    // 1. 将 HTML 十进制实体（&#NNN;）和十六进制实体（&#xHH;）解码为字符
+    // 2. 移除属性值中嵌入的制表符/换行符（可被用于拆分 "javascript:" 等关键字）
+    // 3. 使用更宽松的正则匹配，允许关键字内部出现空白字符
+    const normalized = code
+      .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
+        return String.fromCharCode(parseInt(hex, 16));
+      })
+      .replace(/&#(\d+);/g, function (_, dec) {
+        return String.fromCharCode(parseInt(dec, 10));
+      })
+      .replace(/[\t\n\r]/g, "");
+    const dangerous = /j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:|data\s*:/i;
+    const dangerousTags = /<\s*(svg|iframe|object|embed)\b/i;
+    const dangerousAttrs = /\bon\w+\s*=/i;
+    if (dangerous.test(normalized) || dangerousTags.test(code) || dangerousAttrs.test(code)) {
+      console.warn("[HTML注入器] 检测到潜在危险代码（含事件属性或危险标签），请确认来源可信");
+    }
+
+    const temp = document.createElement("div");
+    temp.innerHTML = code;
+
+    while (temp.firstChild) {
+      const node = temp.firstChild;
+      if (node.nodeType === 1 && node.tagName === "SCRIPT") {
+        injectScriptNode(target, node);
+        temp.removeChild(node);
+      } else {
+        target.appendChild(node);
+      }
+    }
+  }
+
+
   // 防止重复注入
   if (window.__HTML_INJECTOR_DONE__) return;
   window.__HTML_INJECTOR_DONE__ = true;
@@ -321,6 +326,7 @@ function mainWorldInject(code, boostZindex) {
 
   injectUserHtml(target, code);
 }
+
 
 /**
  * 清除页面中的防重复注入标记，使下次注入可生效
@@ -414,7 +420,9 @@ function isDomainAllowed(tabUrl, domainRulesText) {
   }
 
   // 从 URL 中提取主机名
-  const hostname = "";
+  // 必须是 let：原实现用 const 声明后在 try 里赋值，会抛
+  // TypeError 并被下面的 catch 吞掉，导致「配置了域名规则就一律返回 false」
+  let hostname = "";
   try {
     hostname = new URL(tabUrl).hostname;
   } catch (e) {
@@ -426,7 +434,8 @@ function isDomainAllowed(tabUrl, domainRulesText) {
   // 逐行解析规则，支持通配符
   const rules = domainRulesText.split("\n");
   for (let i = 0; i < rules.length; i++) {
-    const rule = rules[i].trim();
+    // 同样是 let：下面要去掉协议前缀后重新赋值
+    let rule = rules[i].trim();
     if (!rule) continue;
 
     // 移除可能的协议前缀
