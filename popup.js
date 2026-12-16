@@ -114,7 +114,7 @@
   /**
    * 保存配置到 chrome.storage.local
    */
-  function saveConfig() {
+  function saveConfig(statusText) {
     const enabled = enabledToggle.checked;
     const code = htmlCodeTextarea.value;
     let timing = "immediate";
@@ -145,7 +145,7 @@
           showSaveStatus("保存失败");
           return;
         }
-        showSaveStatus("已自动保存");
+        showSaveStatus(statusText || "已自动保存");
       }
     );
   }
@@ -355,8 +355,7 @@
   }
 
   saveBtn.addEventListener("click", function () {
-    saveConfig();
-    showSaveStatus("已保存");
+    saveConfig("已保存");
   });
 
   // popup 关闭前同步保存，防止快速关闭导致最后一次输入丢失
