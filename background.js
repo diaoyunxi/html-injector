@@ -5,7 +5,7 @@
  * 使用 chrome.scripting.executeScript 配合 world: "MAIN"
  * 将代码直接注入页面的主世界（MAIN world），绕过内容脚本隔离限制
  * 
- * 同时配合 declarativeNetRequest 移除 CSP 头，确保外部脚本不会被阻止
+ * 注：当前未启用 CSP 响应头移除（rules.json 为空，见 doc/06-技术说明.md）
  * 
  * 置顶显示功能：
  * - 注入 CSS 强制高 z-index（2147483647）用于常见 widget 选择器
@@ -401,7 +401,7 @@ function initConfig() {
       cachedConfig.htmlCode = result.htmlCode || "";
       cachedConfig.injectTiming = result.injectTiming || "immediate";
       cachedConfig.zindexBoost = result.zindexBoost !== false;
-      cachedConfig.domainRules = result.domainRules || "";
+      cachedConfig.domainRules = typeof result.domainRules === "string" ? result.domainRules : "";
     }
   );
 }
@@ -415,7 +415,7 @@ function initConfig() {
  */
 function isDomainAllowed(tabUrl, domainRulesText) {
   // 规则为空时，注入所有域名
-  if (!domainRulesText || !domainRulesText.trim()) {
+  if (typeof domainRulesText !== "string" || !domainRulesText.trim()) {
     return true;
   }
 
@@ -523,12 +523,18 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
     cachedConfig.zindexBoost = changes.zindexBoost.newValue !== false;
   }
   if (changes.domainRules !== undefined) {
-    cachedConfig.domainRules = changes.domainRules.newValue || "";
+    cachedConfig.domainRules = typeof changes.domainRules.newValue === "string"
+      ? changes.domainRules.newValue : "";
   }
 
   if (changes.enabled || changes.htmlCode || changes.zindexBoost || changes.domainRules) {
     // 代码或开关变更时，清除当前页面的防重复注入标记，使注入可重新生效
-    if (changes.htmlCode) {
+    // 页面上一旦注入过，__HTML_INJECTOR_DONE__ 会挡住后续注入。
+    // 除改代码外，重新开启开关或改变置顶/域名规则也需要先清标记，
+    // 否则这些改动对已打开的页面完全不生效。
+    const needClearMark = changes.htmlCode || (changes.enabled && cachedConfig.enabled) ||
+      changes.zindexBoost || changes.domainRules;
+    if (needClearMark) {
       chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
         if (chrome.runtime.lastError) {
           console.error("[HTML注入器] query tabs 失败:", chrome.runtime.lastError.message);
@@ -588,3 +594,8 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     checkForUpdate();
   }
 });
+
+// MV3 Service Worker 会被浏览器反复挂起并重新加载，onInstalled / onStartup
+// 只在安装与浏览器启动时触发，不会在 worker 被事件唤醒时重放。若不在这里
+// 重新读取 storage，cachedConfig 会保持全 false，所有注入静默停止。
+initConfig();
