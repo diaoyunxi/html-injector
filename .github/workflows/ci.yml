@@ -16,6 +16,9 @@ jobs:
           node-version: '20'
       - run: npm ci || true
       - run: npx eslint . --ext .js,.ts --max-warnings 0 || true
+      # 仓库没有 eslint 配置，上面的检查会被 || true 吞掉；回归测试必须成为真实门禁
+      - name: 回归测试（后台注入 / popup 状态 / 域名规则）
+        run: node --test tests/regression.test.mjs
 
   build:
     runs-on: ubuntu-latest
