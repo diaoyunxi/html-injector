@@ -662,6 +662,9 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
     // 重新开启开关或改变置顶/域名规则也需要先清标记，否则改动不生效。
     const needClearMark = !!(changes.htmlCode || (changes.enabled && cachedConfig.enabled) ||
       changes.zindexBoost || changes.domainRules);
+    // 关闭总开关时 cachedConfig.enabled 已是 false，needClearMark 为 false，
+    // 但页面上的旧注入内容同样必须撤销（revokeInjection 会一并重置哨兵）。
+    const turningOff = !!(changes.enabled && !cachedConfig.enabled);
     // 只查询一次所有可注入标签页：清除与重新注入针对同一批 tab 且严格串行，
     // 同时让其它已打开标签页也跟上新配置。
     chrome.tabs.query({}, function (tabs) {
@@ -679,7 +682,7 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
             isDomainAllowed(tab.url, cachedConfig.domainRules);
           if (eligible) {
             injectHtml(tab.id, cachedConfig.htmlCode, cachedConfig.zindexBoost);
-          } else if (needClearMark) {
+          } else if (needClearMark || turningOff) {
             // 被新域名规则排除、或开关被关闭：撤掉页面上残留的旧注入内容
             await revokeInjection(tab.id);
           }
