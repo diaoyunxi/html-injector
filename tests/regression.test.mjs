@@ -347,3 +347,39 @@ test("旧的自动保存回调不能覆盖较新的手动保存状态", async ()
   await h.flush();
   assert.equal(h.el("saveStatus").textContent, "已保存");
 });
+
+// ---------------- 域名规则按主机名匹配 ----------------
+
+test("域名规则支持带协议/路径的 URL 写法，且大小写、端口不敏感", () => {
+  const env = bootBackground();
+  const allowed = vm.runInContext("isDomainAllowed", env.ctx);
+  const cases = [
+    ["https://example.com/page", "https://example.com/"],
+    ["https://example.com/page", "http://example.com/path"],
+    ["https://sub.example.com/x", "*.Example.com"],
+    ["https://sub.example.com/x", "https://*.example.com/"],
+    ["https://example.com/p", "example.com:8443"],
+    ["https://example.com/p", "https://example.com:8443/path"],
+    ["https://example.com/", "EXAMPLE.COM."],
+  ];
+  for (const [url, rules] of cases) {
+    assert.equal(allowed(url, rules), true, `规则 ${rules} 应匹配 ${url}`);
+  }
+});
+
+test("规范化后的规则仍只放行匹配的主机名", () => {
+  const env = bootBackground();
+  const allowed = vm.runInContext("isDomainAllowed", env.ctx);
+  assert.equal(allowed("https://other.com/", "https://example.com/"), false);
+  assert.equal(allowed("https://example.com.evil.com/", "*.example.com/"), false);
+  assert.equal(allowed("https://notexample.com/", "*.example.com"), false);
+  // 原有语义：*.example.com 同时匹配裸域与任意层级子域
+  assert.equal(allowed("https://example.com/", "*.example.com"), true);
+  assert.equal(allowed("https://a.b.example.com/", "*.example.com"), true);
+  // 精确匹配不能顺带放行子域
+  assert.equal(allowed("https://sub.example.com/", "example.com"), false);
+  // fail closed 与空规则保持不变
+  assert.equal(allowed("https://example.com/", null), false);
+  assert.equal(allowed("https://example.com/", ""), true);
+  assert.equal(allowed("not a url", "example.com"), false);
+});

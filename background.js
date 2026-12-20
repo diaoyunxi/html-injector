@@ -552,21 +552,33 @@ function isDomainAllowed(tabUrl, domainRulesText) {
     console.warn("[HTML注入器] 无法解析 URL 主机名:", tabUrl);
     return false;
   }
+  // URL.hostname 已小写且不含端口；统一去掉 FQDN 结尾点便于比较
+  hostname = hostname.toLowerCase().replace(/\.$/, "");
   if (!hostname) return false;
 
   // 逐行解析规则，支持通配符
   const rules = domainRulesText.split("\n");
   for (let i = 0; i < rules.length; i++) {
-    // 同样是 let：下面要去掉协议前缀后重新赋值
+    // 同样是 let：下面要规范化后重新赋值
     let rule = rules[i].trim();
     if (!rule) continue;
 
-    // 移除可能的协议前缀
-    rule = rule.replace(/^https?:\/\//, "");
+    // 规范化为纯主机名：规则允许写成 https://example.com/path 这样的
+    // URL 形式（注释早已承诺"移除可能的协议前缀"，但只去掉前缀会留下
+    // 路径、端口和大小写差异，而 URL.hostname 不含这些，规则会静默失效）。
+    rule = rule.replace(/^https?:\/\//i, "");
+    rule = rule.split(/[/?#]/, 1)[0];       // 去掉路径/查询/片段
+    rule = rule.replace(/^.*@/, "");        // 去掉 userinfo
+    if (!rule.startsWith("[")) {           // IPv6 字面量不处理端口
+      rule = rule.replace(/:\d+$/, "");
+    }
+    rule = rule.toLowerCase().replace(/\.$/, "");
+    if (!rule) continue;
 
     if (rule.indexOf("*.") === 0) {
       // 通配符规则：*.example.com 匹配 sub.example.com 和 example.com
       const baseDomain = rule.slice(2); // 去掉 *.
+      if (!baseDomain) continue;       // 只剩 "*." 的畸形规则不匹配任何域名
       if (hostname === baseDomain || hostname.endsWith("." + baseDomain)) {
         return true;
       }
