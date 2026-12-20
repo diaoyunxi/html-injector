@@ -201,6 +201,16 @@ test("配置变更时清除与重新注入严格按序执行", async () => {
   assert.equal(kinds[1], "inject", "清除完成后才能注入");
 });
 
+test("关闭总开关时撤销页面上的注入内容", async () => {
+  const env = bootBackground({ ...STORAGE }, { fireInstalled: true });
+  await nextTick();
+  env.changed({ enabled: { oldValue: true, newValue: false } });
+  await env.flush();
+  assert.ok(env.calls.some(isRevoke), "关闭开关必须撤掉残留的注入内容");
+  assert.equal(injected(env).length, 0, "关闭开关后不能再发起注入");
+  assert.equal(env.fakeWindow.__HTML_INJECTOR_DONE__, false);
+});
+
 test("域名规则排除当前页面时撤销注入内容", async () => {
   const env = bootBackground({ ...STORAGE }, { fireInstalled: true });
   await nextTick();
