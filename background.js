@@ -5,7 +5,7 @@
  * 使用 chrome.scripting.executeScript 配合 world: "MAIN"
  * 将代码直接注入页面的主世界（MAIN world），绕过内容脚本隔离限制
  * 
- * 同时配合 declarativeNetRequest 移除 CSP 头，确保外部脚本不会被阻止
+ * 注：当前未启用 CSP 响应头移除（rules.json 为空，见 doc/06-技术说明.md）
  * 
  * 置顶显示功能：
  * - 注入 CSS 强制高 z-index（2147483647）用于常见 widget 选择器
@@ -37,6 +37,12 @@ const cachedConfig = {
 
 // MutationObserver 定时器引用，用于清理
 let observerTimerId = null;
+
+// worker 唤醒时 storage.local.get 是异步的。在它完成之前到达的
+// tabs.onUpdated 事件先排队，配置就绪后按原顺序重放，避免首屏漏注入。
+let pendingTabUpdates = [];
+// 读取失败/回调不返回时保持 pending 并重试，绝不带着空缓存开始工作。
+let configReady = Promise.resolve();
 
 /**
  * 比较版本号（支持语义化版本格式 x.y.z）
@@ -129,6 +135,29 @@ function checkForUpdate() {
  */
 function mainWorldInject(code, boostZindex) {
 
+  /** 移除上一次注入留下的内容、样式、内联 z-index、observer 与脚本节点。
+   *  重新启用/改配置时 clearInjectionMark 只重置哨兵，若不清旧内容就会
+   *  出现重复 DOM 与脚本重跑，且关闭 boost 后旧的置顶效果仍会残留。 */
+  function cleanupPrevious() {
+    const oldRoot = document.getElementById("__html_injector_root__");
+    if (oldRoot && oldRoot.parentNode) oldRoot.parentNode.removeChild(oldRoot);
+    const oldStyle = document.getElementById("__html_injector_zindex_boost__");
+    if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
+    if (window.__HTML_INJECTOR_OBSERVER__) {
+      try { window.__HTML_INJECTOR_OBSERVER__.disconnect(); } catch (e) {}
+      window.__HTML_INJECTOR_OBSERVER__ = null;
+    }
+    if (window.__HTML_INJECTOR_TIMER__) {
+      clearTimeout(window.__HTML_INJECTOR_TIMER__);
+      window.__HTML_INJECTOR_TIMER__ = null;
+    }
+    const boosted = window.__HTML_INJECTOR_BOOSTED__ || [];
+    for (let i = 0; i < boosted.length; i++) {
+      try { boosted[i].style.removeProperty("z-index"); } catch (e) {}
+    }
+    window.__HTML_INJECTOR_BOOSTED__ = [];
+  }
+
   /**
    * 注入置顶显示的 CSS 规则
    * @param {Element} target - 注入目标（head 或 documentElement）
@@ -196,6 +225,9 @@ function mainWorldInject(code, boostZindex) {
    */
   function boostNodeZindex(node) {
     if (isWidgetLike(node)) {
+      const boosted = window.__HTML_INJECTOR_BOOSTED__ || (window.__HTML_INJECTOR_BOOSTED__ = []);
+      // 记录原值，以便关闭 boost / 重新注入时精确恢复
+      if (boosted.indexOf(node) < 0) boosted.push(node);
       node.style.setProperty("z-index", "2147483647", "important");
     }
     // 使用 TreeWalker 遍历子孙节点，避免 querySelectorAll 创建中间数组
@@ -212,6 +244,8 @@ function mainWorldInject(code, boostZindex) {
       while (walker.nextNode()) {
         const child = walker.currentNode;
         if (isWidgetLike(child)) {
+          const boosted = window.__HTML_INJECTOR_BOOSTED__ || (window.__HTML_INJECTOR_BOOSTED__ = []);
+          if (boosted.indexOf(child) < 0) boosted.push(child);
           child.style.setProperty("z-index", "2147483647", "important");
         }
       }
@@ -245,7 +279,9 @@ function mainWorldInject(code, boostZindex) {
       zObserver.disconnect();
     }, 30000);
 
-    // 返回 timerId 以便外部需要时清理
+    // 挂到 window，重新注入/关闭 boost 时可以 disconnect 并清掉定时器
+    window.__HTML_INJECTOR_OBSERVER__ = zObserver;
+    window.__HTML_INJECTOR_TIMER__ = timerId;
     return timerId;
   }
 
@@ -298,23 +334,31 @@ function mainWorldInject(code, boostZindex) {
       console.warn("[HTML注入器] 检测到潜在危险代码（含事件属性或危险标签），请确认来源可信");
     }
 
+    // 所有注入内容（含重建的 script 节点）放进同一个容器，
+    // 重新注入时整棵移除，避免页面出现重复内容。
+    const root = document.createElement("div");
+    root.id = "__html_injector_root__";
+    (document.body || document.head || document.documentElement).appendChild(root);
+
     const temp = document.createElement("div");
     temp.innerHTML = code;
 
     while (temp.firstChild) {
       const node = temp.firstChild;
       if (node.nodeType === 1 && node.tagName === "SCRIPT") {
-        injectScriptNode(target, node);
+        injectScriptNode(root, node);
         temp.removeChild(node);
       } else {
-        target.appendChild(node);
+        root.appendChild(node);
       }
     }
   }
 
 
-  // 防止重复注入
+  // 防止同一轮导航内重复注入
   if (window.__HTML_INJECTOR_DONE__) return;
+  // 哨兵已被 clearInjectionMark 重置：先清掉上一轮注入内容，再重新注入
+  cleanupPrevious();
   window.__HTML_INJECTOR_DONE__ = true;
 
   const target = document.head || document.documentElement;
@@ -333,7 +377,9 @@ function mainWorldInject(code, boostZindex) {
  * @param {number} tabId - 标签页 ID
  */
 function clearInjectionMark(tabId) {
-  chrome.scripting.executeScript({
+  // 返回 Promise：调用方必须等它完成后再发起重新注入，避免
+  // 清除与注入两个 executeScript 乱序导致旧哨兵挡住新配置。
+  return chrome.scripting.executeScript({
     target: { tabId: tabId },
     world: "MAIN",
     func: function () {
@@ -347,6 +393,41 @@ function clearInjectionMark(tabId) {
       if (msg.indexOf(ignorable[i]) >= 0) return;
     }
     console.error("[HTML注入器] 清除注入标记失败:", msg);
+  });
+}
+
+/** 撤销某个页面已注入的内容（域名规则将其排除、或功能被关闭时调用）。 */
+function revokeInjection(tabId) {
+  return chrome.scripting.executeScript({
+    target: { tabId: tabId },
+    world: "MAIN",
+    func: function () {
+      const root = document.getElementById("__html_injector_root__");
+      if (root && root.parentNode) root.parentNode.removeChild(root);
+      const style = document.getElementById("__html_injector_zindex_boost__");
+      if (style && style.parentNode) style.parentNode.removeChild(style);
+      if (window.__HTML_INJECTOR_OBSERVER__) {
+        try { window.__HTML_INJECTOR_OBSERVER__.disconnect(); } catch (e) {}
+        window.__HTML_INJECTOR_OBSERVER__ = null;
+      }
+      if (window.__HTML_INJECTOR_TIMER__) {
+        clearTimeout(window.__HTML_INJECTOR_TIMER__);
+        window.__HTML_INJECTOR_TIMER__ = null;
+      }
+      const boosted = window.__HTML_INJECTOR_BOOSTED__ || [];
+      for (let i = 0; i < boosted.length; i++) {
+        try { boosted[i].style.removeProperty("z-index"); } catch (e) {}
+      }
+      window.__HTML_INJECTOR_BOOSTED__ = [];
+      window.__HTML_INJECTOR_DONE__ = false;
+    },
+  }).catch(function (err) {
+    const msg = (err && err.message) || "";
+    const ignorable = ["Cannot access", "Cannot inject"];
+    for (let i = 0; i < ignorable.length; i++) {
+      if (msg.indexOf(ignorable[i]) >= 0) return;
+    }
+    console.error("[HTML注入器] 撤销注入失败:", msg);
   });
 }
 
@@ -389,21 +470,63 @@ function initConfig() {
     console.error("[HTML注入器] 读取 manifest 失败:", e && e.message);
   }
 
-  // 预加载配置到内存缓存
-  chrome.storage.local.get(
-    ["enabled", "htmlCode", "injectTiming", "zindexBoost", "domainRules"],
-    function (result) {
-      if (chrome.runtime.lastError) {
-        console.error("[HTML注入器] 初始化读取配置失败:", chrome.runtime.lastError.message);
-        return;
-      }
-      cachedConfig.enabled = result.enabled || false;
-      cachedConfig.htmlCode = result.htmlCode || "";
-      cachedConfig.injectTiming = result.injectTiming || "immediate";
-      cachedConfig.zindexBoost = result.zindexBoost !== false;
-      cachedConfig.domainRules = result.domainRules || "";
+  const KEYS = ["enabled", "htmlCode", "injectTiming", "zindexBoost", "domainRules"];
+  pendingTabUpdates = [];
+  configReady = new Promise(function (resolve) {
+    let attempts = 0;
+    let settled = false;
+    const watchdogs = new Set();
+    function finish() {
+      if (settled) return;
+      settled = true;
+      watchdogs.forEach(function (id) { clearTimeout(id); });
+      watchdogs.clear();
+      resolve();
     }
-  );
+    function retry(reason) {
+      if (settled) return;
+      console.error("[HTML注入器] 初始化读取配置失败:", reason);
+      attempts++;
+      // 持续重试直到读成功；重试期间 pendingTabUpdates 保持非空，
+      // tab 事件继续排队，不会带着空缓存开始注入。
+      setTimeout(attempt, Math.min(100 * attempts, 2000));
+    }
+    function attempt() {
+      if (settled) return;
+      let watchdog = null;
+      try {
+        chrome.storage.local.get(KEYS, function (result) {
+          if (watchdog !== null) { clearTimeout(watchdog); watchdogs.delete(watchdog); watchdog = null; }
+          if (settled) return;
+          if (chrome.runtime.lastError) { retry(chrome.runtime.lastError.message); return; }
+          cachedConfig.enabled = result.enabled || false;
+          cachedConfig.htmlCode = result.htmlCode || "";
+          cachedConfig.injectTiming = result.injectTiming || "immediate";
+          cachedConfig.zindexBoost = result.zindexBoost !== false;
+          // 非字符串是损坏配置：用 null 表示"无效"，isDomainAllowed 会拒绝所有域名。
+          // 不能归一化成空串，否则 Restricted injection 会退化成全局注入。
+          cachedConfig.domainRules = typeof result.domainRules === "string" ? result.domainRules : null;
+          finish();
+        });
+        // 回调迟迟不触发：当作瞬时故障重试，不让注入永久停用
+        if (!settled) {
+          watchdog = setTimeout(function () {
+            watchdogs.delete(watchdog);
+            watchdog = null;
+            retry("storage callback timeout");
+          }, 5000);
+          watchdogs.add(watchdog);
+        }
+      } catch (e) {
+        retry(e && e.message);
+      }
+    }
+    attempt();
+  }).then(function () {
+    const queued = pendingTabUpdates || [];
+    pendingTabUpdates = null; // 之后到达的事件直接处理
+    queued.forEach(function (fn) { fn(); });
+  });
 }
 
 /**
@@ -414,10 +537,10 @@ function initConfig() {
  * @returns {boolean} 规则为空时返回 true（注入所有域名）；否则仅匹配的域名返回 true
  */
 function isDomainAllowed(tabUrl, domainRulesText) {
+  // 非字符串视为损坏配置，fail closed，绝不退化成"允许所有域名"
+  if (typeof domainRulesText !== "string") return false;
   // 规则为空时，注入所有域名
-  if (!domainRulesText || !domainRulesText.trim()) {
-    return true;
-  }
+  if (!domainRulesText.trim()) return true;
 
   // 从 URL 中提取主机名
   // 必须是 let：原实现用 const 声明后在 try 里赋值，会抛
@@ -462,7 +585,7 @@ function isDomainAllowed(tabUrl, domainRulesText) {
  * 监听标签页更新事件
  * 根据用户选择的注入时机，在页面加载的不同阶段注入代码
  */
-chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+function handleTabUpdate(tabId, changeInfo, tab) {
   // 只处理 http/https 页面
   if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
     return;
@@ -500,11 +623,17 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
       injectHtml(tabId, htmlCode, boost);
     }
   }
+}
+
+chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+  const run = function () { handleTabUpdate(tabId, changeInfo, tab); };
+  if (pendingTabUpdates) pendingTabUpdates.push(run);
+  else run();
 });
 
 /**
  * 监听开关状态变化
- * 当用户打开开关或修改代码时，立即向当前活动标签页注入代码
+ * 当用户打开开关或修改配置时，同步刷新所有已打开的可注入标签页
  */
 chrome.storage.onChanged.addListener(function (changes, areaName) {
   if (areaName !== "local") return;
@@ -523,36 +652,42 @@ chrome.storage.onChanged.addListener(function (changes, areaName) {
     cachedConfig.zindexBoost = changes.zindexBoost.newValue !== false;
   }
   if (changes.domainRules !== undefined) {
-    cachedConfig.domainRules = changes.domainRules.newValue || "";
+    // 非字符串同样 fail closed，不能归一化成"允许所有域名"
+    cachedConfig.domainRules = typeof changes.domainRules.newValue === "string"
+      ? changes.domainRules.newValue : null;
   }
 
   if (changes.enabled || changes.htmlCode || changes.zindexBoost || changes.domainRules) {
-    // 代码或开关变更时，清除当前页面的防重复注入标记，使注入可重新生效
-    if (changes.htmlCode) {
-      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-        if (chrome.runtime.lastError) {
-          console.error("[HTML注入器] query tabs 失败:", chrome.runtime.lastError.message);
-          return;
+    // 页面上一旦注入过，__HTML_INJECTOR_DONE__ 会挡住后续注入。除改代码外，
+    // 重新开启开关或改变置顶/域名规则也需要先清标记，否则改动不生效。
+    const needClearMark = !!(changes.htmlCode || (changes.enabled && cachedConfig.enabled) ||
+      changes.zindexBoost || changes.domainRules);
+    // 只查询一次所有可注入标签页：清除与重新注入针对同一批 tab 且严格串行，
+    // 同时让其它已打开标签页也跟上新配置。
+    chrome.tabs.query({}, function (tabs) {
+      if (chrome.runtime.lastError) {
+        console.error("[HTML注入器] query tabs 失败:", chrome.runtime.lastError.message);
+        return;
+      }
+      (async function () {
+        for (const tab of tabs || []) {
+          if (!tab.id || !tab.url ||
+              !(tab.url.startsWith("http://") || tab.url.startsWith("https://"))) continue;
+          // 必须等清除完成再决定注入或撤销，避免两个 executeScript 乱序
+          if (needClearMark) await clearInjectionMark(tab.id);
+          const eligible = cachedConfig.enabled && cachedConfig.htmlCode &&
+            isDomainAllowed(tab.url, cachedConfig.domainRules);
+          if (eligible) {
+            injectHtml(tab.id, cachedConfig.htmlCode, cachedConfig.zindexBoost);
+          } else if (needClearMark) {
+            // 被新域名规则排除、或开关被关闭：撤掉页面上残留的旧注入内容
+            await revokeInjection(tab.id);
+          }
         }
-        if (tabs[0] && tabs[0].id) {
-          clearInjectionMark(tabs[0].id);
-        }
+      })().catch(function (e) {
+        console.error("[HTML注入器] 应用配置变更失败:", e && e.message);
       });
-    }
-
-    if (cachedConfig.enabled && cachedConfig.htmlCode) {
-      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-        if (chrome.runtime.lastError) {
-          console.error("[HTML注入器] query tabs 失败:", chrome.runtime.lastError.message);
-          return;
-        }
-        if (tabs[0] && tabs[0].url &&
-            (tabs[0].url.startsWith("http://") || tabs[0].url.startsWith("https://")) &&
-            isDomainAllowed(tabs[0].url, cachedConfig.domainRules)) {
-          injectHtml(tabs[0].id, cachedConfig.htmlCode, cachedConfig.zindexBoost);
-        }
-      });
-    }
+    });
   }
 });
 
@@ -588,3 +723,8 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     checkForUpdate();
   }
 });
+
+// MV3 Service Worker 会被浏览器反复挂起并重新加载，onInstalled / onStartup
+// 只在安装与浏览器启动时触发，不会在 worker 被事件唤醒时重放。若不在这里
+// 重新读取 storage，cachedConfig 会保持全 false，所有注入静默停止。
+initConfig();
