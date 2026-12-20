@@ -114,7 +114,16 @@
   /**
    * 保存配置到 chrome.storage.local
    */
+  // 保存代次：只让最新一次保存更新状态文案，早于它的自动保存回调一律忽略
+  let saveGeneration = 0;
+
   function saveConfig(statusText) {
+    // 手动/直接保存要取消待执行的防抖保存，否则它会晚一步把状态改成"已自动保存"
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    const generation = ++saveGeneration;
     const enabled = enabledToggle.checked;
     const code = htmlCodeTextarea.value;
     let timing = "immediate";
@@ -142,10 +151,12 @@
       function () {
         if (chrome.runtime.lastError) {
           console.error("[HTML注入器] 保存配置失败:", chrome.runtime.lastError.message);
-          showSaveStatus("保存失败");
+          if (generation === saveGeneration) showSaveStatus("保存失败");
           return;
         }
-        showSaveStatus(statusText || "已自动保存");
+        if (generation !== saveGeneration) return;
+        // statusText 可能是 change 监听器传进来的 Event 对象，只能接受字符串
+        showSaveStatus(typeof statusText === "string" ? statusText : "已自动保存");
       }
     );
   }
@@ -155,7 +166,10 @@
    */
   function debouncedSave() {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveConfig, 300);
+    saveTimer = setTimeout(function () {
+      saveTimer = null;
+      saveConfig();
+    }, 300);
   }
 
   /**
@@ -319,10 +333,10 @@
   htmlCodeTextarea.addEventListener("input", debouncedSave);
 
   for (let i = 0; i < timingRadios.length; i++) {
-    timingRadios[i].addEventListener("change", saveConfig);
+    timingRadios[i].addEventListener("change", function () { saveConfig(); });
   }
 
-  zindexBoostCheckbox.addEventListener("change", saveConfig);
+  zindexBoostCheckbox.addEventListener("change", function () { saveConfig(); });
 
   // 域名规则输入：自动保存
   if (domainRulesTextarea) {
